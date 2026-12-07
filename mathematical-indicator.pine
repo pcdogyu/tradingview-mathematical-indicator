@@ -26,18 +26,18 @@
 //  ───────────────────────────────────────────────────────────────────────────────────────────────
 //   • Everything runs on CLOSED candles. Higher-timeframe data uses the previous CLOSED candle
 //     (expr[1] + lookahead_on): nothing repaints.
-//   • Entries are simulated from OHLC: a stop order fills when a later candle trades through it.
-//     When the rubber band wick and the break happen in the same candle, the dip is assumed first.
-//   • The on-chart record is this chart's history, no fees or slippage.
+//   • Entries and exits are sent to TradingView's strategy broker emulator. Historical fills follow
+//     its OHLC path assumptions; configure quantity, commission and slippage in Strategy Properties.
+//   • The on-chart record remains a signal-side estimate; Strategy Tester reports emulator fills.
 //   • Built for 5 to 15 minute charts on futures, forex, gold, indices and crypto.
 //
 //  HOW TO INSTALL: in the Pine Editor press Ctrl+A (Cmd+A on Mac) and delete the default code
-//  FIRST, then paste this whole file. A script can only hold one indicator() declaration.
+//  FIRST, then paste this whole file. A script can only hold one indicator() or strategy() declaration.
 //
 //  For education and research. Not financial advice.
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 
-indicator("The Mathematical Indicator · 2-Candle Bias", shorttitle = "MATH", overlay = true, max_labels_count = 500, max_boxes_count = 500, max_lines_count = 500, max_bars_back = 150)
+strategy("The Mathematical Strategy · 2-Candle Bias", shorttitle = "MATH", overlay = true, pyramiding = 0, default_qty_type = strategy.fixed, default_qty_value = 1, calc_on_order_fills = false, max_labels_count = 500, max_boxes_count = 500, max_lines_count = 500, max_bars_back = 150)
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  INPUTS
@@ -853,6 +853,7 @@ var float  bLo      = na
 var int    bBar     = na
 var float  trig     = na
 var bool   wickSeen = false
+var bool   orderSent = false
 var float  eP       = na
 var float  sP       = na
 var float  risk     = na
@@ -862,6 +863,8 @@ var string tgtSrc   = ""
 var float  preLvl   = na
 var int    eBar     = na
 var int    eT       = na
+var int    closedAtOrder = 0
+var int    closedAtEntry = 0
 var bool   beOn     = false
 var bool   partDone = false
 var bool   fastDone = false
@@ -872,7 +875,7 @@ var array<Fx>    fxAll  = array.new<Fx>()
 var array<label> skips  = array.new<label>()
 var string lastSkip = ""
 
-// Record (this chart's history, no fees)
+// Signal-side record estimate (Strategy Tester reports broker-emulator fills).
 var int    nTr      = 0
 var int    nW       = 0
 var int    nL       = 0
@@ -884,6 +887,7 @@ var float  lastR    = na
 var string lastExit = ""
 
 bool   evArm    = false
+bool   evOrderPlaced = false
 bool   evWick   = false
 bool   evEntry  = false
 bool   evBE     = false
@@ -905,7 +909,7 @@ f_skip(string why, float y, color c) =>
     why
 
 // ── Look for the breakout candle (only inside the first hour, only in the bias direction)
-bool canLook = cf and st == 0 and sessIdx != 0 and sIdx == sessIdx and tradesSess < maxTradesSess and sBias != 0
+bool canLook = cf and st == 0 and strategy.position_size == 0 and sessIdx != 0 and sIdx == sessIdx and tradesSess < maxTradesSess and sBias != 0
 if canLook
     int   side = sBias
     bool  ok   = side == 1 ? okL and close > open and strongC : okS and close < open and strongC
@@ -961,89 +965,148 @@ if canLook
             fxAll.push(fx)
             f_trimFx(fxAll, keepFx * 2)
 
-// ── Stop order working: wait for the rubber band wick, then the break
+// ── Entry fills: synchronize the setup state with TradingView's broker emulator.
+if st == 1 and orderSent and (strategy.position_size != 0 or strategy.closedtrades > closedAtOrder)
+    bool  closedOnFillBar = strategy.position_size == 0
+    int   fillTrade      = strategy.closedtrades - 1
+    float fillPrice      = closedOnFillBar ? strategy.closedtrades.entry_price(fillTrade) : strategy.position_avg_price
+    st          := 2
+    orderSent   := false
+    eP          := fillPrice
+    risk        := math.max(math.abs(eP - sP), syminfo.mintick)
+    r1          := eP + sd * risk
+    eBar        := bar_index
+    eT          := time
+    closedAtEntry := strategy.closedtrades
+    beOn        := false
+    partDone    := not closedOnFillBar and exitPlan == EX_LEVEL and partPct > 0 and strategy.closedtrades > closedAtOrder
+    if partDone
+        beOn := true
+        sP   := eP
+    fastDone    := false
+    fastCnt     := 0
+    tradesSess += 1
+    evEntry     := true
+    // Targets: the first level beyond 1R (capped), and any level before 1R moves the stop to breakeven.
+    [nl, nlTfc]   = f_nextLevel(sd, eP, risk * 0.05)
+    [far, farTfc] = f_nextLevel(sd, r1 - sd * risk * 0.02, 0)
+    float capPx = eP + sd * maxR * risk
+    if exitPlan == EX_1R
+        tgt    := r1
+        tgtSrc := "1:1"
+    else if na(far) or (sd == 1 ? far > capPx : far < capPx)
+        tgt    := capPx
+        tgtSrc := str.tostring(maxR, "#.#") + "R cap · open space"
+    else
+        tgt    := far
+        tgtSrc := f_lvlTfName(farTfc) + (sd == 1 ? " ceiling" : " floor")
+    preLvl := not na(nl) and (sd == 1 ? nl < r1 : nl > r1) ? nl : na
+    Fx fx = Fx.new()
+    if showTrades
+        color ec = sd == 1 ? cBuy : cSell
+        int   x1 = time + barMs * 8
+        fx.b1 := box.new(time, eP, x1, sP, xloc = xloc.bar_time, border_color = color.new(cSell, 60), border_width = 1, bgcolor = color.new(cSell, 85))
+        fx.b2 := box.new(time, tgt, x1, eP, xloc = xloc.bar_time, border_color = color.new(cBuy, 60), border_width = 1, bgcolor = color.new(cBuy, 87))
+        fx.l1 := line.new(time, r1, x1, r1, xloc = xloc.bar_time, color = color.new(cGold, 10), width = 1, style = line.style_dotted)
+        fx.t1 := label.new(time, sd == 1 ? low - atr * 0.25 : high + atr * 0.25, "③ ENTRY " + (sd == 1 ? "▲ " : "▼ ") + str.tostring(eP, format.mintick), xloc = xloc.bar_time, style = sd == 1 ? label.style_label_up : label.style_label_down, color = color.new(ec, 5), textcolor = #001018, size = size.small)
+        fx.t2 := label.new(x1, tgt, "TARGET · " + tgtSrc, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(C_PILL, 10), textcolor = cBuy, size = size.tiny)
+        fx.t3 := label.new(x1, r1, "1R → BREAKEVEN", xloc = xloc.bar_time, style = label.style_label_left, color = color.new(C_PILL, 10), textcolor = cGold, size = size.tiny)
+    fxTrd := fx
+    fxAll.push(fx)
+    f_trimFx(fxAll, keepFx * 2)
+    if showSetups and not na(fxSet)
+        line.set_x2(fxSet.l1, time)
+    if closedOnFillBar
+        doExit := true
+        exitPx := strategy.closedtrades.exit_price(fillTrade)
+        string fillExitId = strategy.closedtrades.exit_id(fillTrade)
+        whyTxt := str.contains(fillExitId, "1R") ? "1:1 target" : "Strategy Tester exit"
+
+// ── Stop order working: require the rubber-band wick, then let the broker emulator fill the stop.
 if cf and st == 1 and bar_index > bBar
     float lw      = sd == 1 ? math.min(open, close) - low : high - math.max(open, close)
     bool  wickNow = lw >= wickAtr * atr and cRng > 0 and lw >= wickPct / 100 * cRng
     bool  hit     = sd == 1 ? high >= trig : low <= trig
-    if hit
-        bool dipFirst = wickSeen or (wickNow and (sd == 1 ? open < trig : open > trig))
-        if dipFirst
-            float fillPx = sd == 1 ? math.max(open, trig) : math.min(open, trig)
-            float stp  = sd == 1 ? bLo - bufTicks * syminfo.mintick : bHi + bufTicks * syminfo.mintick
-            float rsk  = math.abs(fillPx - stp)
-            if rsk <= 0
-                doCancel := true
-                whyTxt   := "no room for a stop"
-            else
-                if not wickSeen
-                    evWick := true
-                    if showSetups and not na(fxSet)
-                        fxSet.t3 := label.new(time, sd == 1 ? low - atr * 0.2 : high + atr * 0.2, "② RUBBER BAND ↺", xloc = xloc.bar_time, style = sd == 1 ? label.style_label_up : label.style_label_down, color = color.new(C_PILL, 5), textcolor = cGold, size = size.tiny)
-                st       := 2
-                eP       := fillPx
-                sP       := stp
-                risk     := rsk
-                r1       := fillPx + sd * rsk
-                eBar     := bar_index
-                eT       := time
-                beOn     := false
-                partDone := false
-                fastDone := false
-                fastCnt  := 0
-                tradesSess += 1
-                evEntry  := true
-                // Targets: the first level beyond 1R (capped), and any level before 1R moves the stop to breakeven
-                [nl, nlTfc]   = f_nextLevel(sd, fillPx, rsk * 0.05)
-                [far, farTfc] = f_nextLevel(sd, r1 - sd * rsk * 0.02, 0)
-                float capPx = fillPx + sd * maxR * rsk
-                if exitPlan == EX_1R
-                    tgt    := r1
-                    tgtSrc := "1:1"
-                else if na(far) or (sd == 1 ? far > capPx : far < capPx)
-                    tgt    := capPx
-                    tgtSrc := str.tostring(maxR, "#.#") + "R cap · open space"
-                else
-                    tgt    := far
-                    tgtSrc := f_lvlTfName(farTfc) + (sd == 1 ? " ceiling" : " floor")
-                preLvl := not na(nl) and (sd == 1 ? nl < r1 : nl > r1) ? nl : na
-                Fx fx = Fx.new()
-                if showTrades
-                    color ec = sd == 1 ? cBuy : cSell
-                    int   x1 = time + barMs * 8
-                    fx.b1 := box.new(time, eP, x1, sP, xloc = xloc.bar_time, border_color = color.new(cSell, 60), border_width = 1, bgcolor = color.new(cSell, 85))
-                    fx.b2 := box.new(time, tgt, x1, eP, xloc = xloc.bar_time, border_color = color.new(cBuy, 60), border_width = 1, bgcolor = color.new(cBuy, 87))
-                    fx.l1 := line.new(time, r1, x1, r1, xloc = xloc.bar_time, color = color.new(cGold, 10), width = 1, style = line.style_dotted)
-                    fx.t1 := label.new(time, sd == 1 ? low - atr * 0.25 : high + atr * 0.25, "③ ENTRY " + (sd == 1 ? "▲ " : "▼ ") + str.tostring(eP, format.mintick), xloc = xloc.bar_time, style = sd == 1 ? label.style_label_up : label.style_label_down, color = color.new(ec, 5), textcolor = #001018, size = size.small)
-                    fx.t2 := label.new(x1, tgt, "TARGET · " + tgtSrc, xloc = xloc.bar_time, style = label.style_label_left, color = color.new(C_PILL, 10), textcolor = cBuy, size = size.tiny)
-                    fx.t3 := label.new(x1, r1, "1R → BREAKEVEN", xloc = xloc.bar_time, style = label.style_label_left, color = color.new(C_PILL, 10), textcolor = cGold, size = size.tiny)
-                fxTrd := fx
-                fxAll.push(fx)
-                f_trimFx(fxAll, keepFx * 2)
-                if showSetups and not na(fxSet)
-                    line.set_x2(fxSet.l1, time)
-                // Same candle closes through the stop: out at the stop
-                if sd == 1 ? close <= sP : close >= sP
-                    doExit := true
-                    exitPx := sP
-                    whyTxt := "Stopped"
-        else
-            doCancel := true
-            whyTxt   := "nipple wick · broke with no dip first"
-    else
-        if wickNow and not wickSeen
-            wickSeen := true
-            evWick   := true
-            if showSetups and not na(fxSet)
-                fxSet.t3 := label.new(time, sd == 1 ? low - atr * 0.2 : high + atr * 0.2, "② RUBBER BAND ↺", xloc = xloc.bar_time, style = sd == 1 ? label.style_label_up : label.style_label_down, color = color.new(C_PILL, 5), textcolor = cGold, size = size.tiny)
+    if orderSent
         if sd == 1 ? close < rTop : close > rBot
             doCancel := true
             whyTxt   := "closed back inside the range"
         else if bar_index - bBar >= maxWait
             doCancel := true
             whyTxt   := "stop order expired"
+    else
+        bool validBreakNow = false
+        if hit and not wickSeen
+            bool dipFirst = wickNow and (sd == 1 ? open < trig : open > trig)
+            if dipFirst
+                wickSeen := true
+                validBreakNow := true
+                evWick := true
+                if showSetups and not na(fxSet)
+                    fxSet.t3 := label.new(time, sd == 1 ? low - atr * 0.2 : high + atr * 0.2, "② RUBBER BAND ↺", xloc = xloc.bar_time, style = sd == 1 ? label.style_label_up : label.style_label_down, color = color.new(C_PILL, 5), textcolor = cGold, size = size.tiny)
+            else
+                doCancel := true
+                whyTxt   := "nipple wick · broke with no dip first"
+        else if not hit and wickNow and not wickSeen
+            wickSeen := true
+            evWick   := true
+            if showSetups and not na(fxSet)
+                fxSet.t3 := label.new(time, sd == 1 ? low - atr * 0.2 : high + atr * 0.2, "② RUBBER BAND ↺", xloc = xloc.bar_time, style = sd == 1 ? label.style_label_up : label.style_label_down, color = color.new(C_PILL, 5), textcolor = cGold, size = size.tiny)
+        if not doCancel and not validBreakNow and (sd == 1 ? close < rTop : close > rBot)
+            doCancel := true
+            whyTxt   := "closed back inside the range"
+        else if not doCancel and not validBreakNow and bar_index - bBar >= maxWait
+            doCancel := true
+            whyTxt   := "stop order expired"
+        if not doCancel and wickSeen
+            float stp = sd == 1 ? bLo - bufTicks * syminfo.mintick : bHi + bufTicks * syminfo.mintick
+            if trig == stp
+                doCancel := true
+                whyTxt   := "no room for a stop"
+            else
+                sP        := stp
+                float refRisk = math.max(math.abs(trig - stp), syminfo.mintick)
+                float refR1   = trig + sd * refRisk
+                [refFar, refFarTfc] = f_nextLevel(sd, refR1 - sd * refRisk * 0.02, 0)
+                float refCap  = trig + sd * maxR * refRisk
+                float refTgt  = refCap
+                if exitPlan == EX_1R
+                    refTgt := refR1
+                else if not na(refFar) and (sd == 1 ? refFar <= refCap : refFar >= refCap)
+                    refTgt := refFar
+                closedAtOrder := strategy.closedtrades
+                orderSent := true
+                evOrderPlaced := true
+                if sd == 1
+                    strategy.entry("MATH-L", strategy.long, stop = trig, comment = "Breakout stop")
+                    if exitPlan == EX_1R
+                        strategy.exit("MATH-L-Runner", from_entry = "MATH-L", stop = sP, limit = refR1, qty_percent = 100)
+                    else
+                        if partPct > 0
+                            strategy.exit("MATH-L-1R", from_entry = "MATH-L", stop = sP, limit = refR1, qty_percent = partPct)
+                        if partPct < 100
+                            strategy.exit("MATH-L-Runner", from_entry = "MATH-L", stop = sP, limit = refTgt, qty_percent = 100 - partPct)
+                else
+                    strategy.entry("MATH-S", strategy.short, stop = trig, comment = "Breakout stop")
+                    if exitPlan == EX_1R
+                        strategy.exit("MATH-S-Runner", from_entry = "MATH-S", stop = sP, limit = refR1, qty_percent = 100)
+                    else
+                        if partPct > 0
+                            strategy.exit("MATH-S-1R", from_entry = "MATH-S", stop = sP, limit = refR1, qty_percent = partPct)
+                        if partPct < 100
+                            strategy.exit("MATH-S-Runner", from_entry = "MATH-S", stop = sP, limit = refTgt, qty_percent = 100 - partPct)
 
 if doCancel
+    if orderSent
+        if sd == 1
+            strategy.cancel("MATH-L")
+            strategy.cancel("MATH-L-Runner")
+            strategy.cancel("MATH-L-1R")
+        else
+            strategy.cancel("MATH-S")
+            strategy.cancel("MATH-S-Runner")
+            strategy.cancel("MATH-S-1R")
+    orderSent := false
     st       := 0
     evCancel := true
     lastSkip := whyTxt
@@ -1118,6 +1181,53 @@ if cf and st == 2 and bar_index > eBar
             label.set_text(fxTrd.t3, "✓ STOP AT BREAKEVEN")
             label.new(time, sd == 1 ? high + atr * 0.25 : low - atr * 0.25, "🛡 RISK FREE", xloc = xloc.bar_time, style = sd == 1 ? label.style_label_down : label.style_label_up, color = color.new(cGold, 10), textcolor = #1A1200, size = size.tiny)
 
+// Keep the on-chart state aligned with broker-emulator partial fills.
+if st == 2 and strategy.position_size != 0 and exitPlan == EX_LEVEL and partPct > 0 and strategy.closedtrades > closedAtEntry
+    partDone := true
+    if not beOn
+        beOn := true
+        sP   := eP
+        evBE := true
+
+// Strategy Tester orders: bracket exits use the same stop, 1R and target levels as the signal logic.
+if st == 2 and strategy.position_size != 0
+    if sd == 1
+        if exitPlan == EX_1R
+            strategy.exit("MATH-L-Runner", from_entry = "MATH-L", stop = sP, limit = r1, qty_percent = 100)
+        else
+            if partPct > 0 and not partDone
+                strategy.exit("MATH-L-1R", from_entry = "MATH-L", stop = sP, limit = r1, qty_percent = partPct)
+            else
+                strategy.cancel("MATH-L-1R")
+            if partPct < 100
+                strategy.exit("MATH-L-Runner", from_entry = "MATH-L", stop = sP, limit = tgt, qty_percent = 100 - (partPct > 0 ? partPct : 0))
+            else
+                strategy.cancel("MATH-L-Runner")
+    else
+        if exitPlan == EX_1R
+            strategy.exit("MATH-S-Runner", from_entry = "MATH-S", stop = sP, limit = r1, qty_percent = 100)
+        else
+            if partPct > 0 and not partDone
+                strategy.exit("MATH-S-1R", from_entry = "MATH-S", stop = sP, limit = r1, qty_percent = partPct)
+            else
+                strategy.cancel("MATH-S-1R")
+            if partPct < 100
+                strategy.exit("MATH-S-Runner", from_entry = "MATH-S", stop = sP, limit = tgt, qty_percent = 100 - (partPct > 0 ? partPct : 0))
+            else
+                strategy.cancel("MATH-S-Runner")
+
+// Catch a broker-emulator exit that occurs on the entry bar, before the chart-side record runs.
+if st == 2 and strategy.position_size == 0 and strategy.closedtrades > closedAtEntry and not doExit
+    int lastClosed = strategy.closedtrades - 1
+    doExit := true
+    exitPx := strategy.closedtrades.exit_price(lastClosed)
+    string exitId = strategy.closedtrades.exit_id(lastClosed)
+    whyTxt := str.contains(exitId, "1R") ? "1:1 target" : "Strategy Tester exit"
+
+// Market exits (time/fast warnings or a signal-side fallback) close on the current confirmed bar.
+if doExit and strategy.position_size != 0
+    strategy.close(sd == 1 ? "MATH-L" : "MATH-S", comment = whyTxt, immediately = true)
+
 if doExit
     bool  usePart = partDone and partPct > 0 and exitPlan == EX_LEVEL
     float partial = usePart ? partPct / 100 : 0.0
@@ -1181,12 +1291,10 @@ barcolor(not na(evCol) ? evCol : tintCol, title = "Setup candles")
 
 // Data window values (handy for bots and debugging)
 plot(sBias, "Session bias (1 buy · -1 sell · 0 none)", display = display.data_window)
-plot(st, "State (0 looking · 1 stop order · 2 in trade)", display = display.data_window)
+plot(st, "State (0 looking · 1 setup/order pending · 2 in trade)", display = display.data_window)
 plot(st == 2 ? sd : 0, "Trade side (1 long · -1 short · 0 flat)", display = display.data_window)
 
-alertcondition(evArm, "MATH: stop order placed", "Mathematical Indicator: stop order placed on {{ticker}} ({{interval}})")
-alertcondition(evEntry, "MATH: entry", "Mathematical Indicator: ENTRY on {{ticker}} ({{interval}}) at {{close}}")
-alertcondition(evExit, "MATH: trade closed", "Mathematical Indicator: trade closed on {{ticker}} ({{interval}}) at {{close}}")
+// Strategy alerts use alert() events and broker-emulator order fills.
 
 // ═══════════════════════════════════════════════════════════════════════════════════════════════
 //  🤖 AI AGENT PACKET · JSON ALERTS
@@ -1218,19 +1326,21 @@ f_json(string ev, string status) =>
     j += ",\"story\":{\"bias\":" + f_q(f_biasWord(sBias)) + ",\"daily_candle\":" + f_q(f_dirWord(sD)) + ",\"h4_candle\":" + f_q(f_dirWord(sH)) + ",\"staircase\":" + f_q(f_stairKey(sStory)) + ",\"staircase_tf\":" + f_q(storyTf) + ",\"reason\":" + f_q(sWhy) + "}"
     j += ",\"zone\":{\"mode\":" + f_q(sMode == 2 ? "PULLBACK" : "BREAKOUT") + ",\"daily_ceiling\":" + f_num(dCeil) + ",\"daily_floor\":" + f_num(dFloor) + ",\"position_pct\":" + f_numOrNull(posPct, "0.0") + ",\"at_daily_ceiling\":" + f_bool(atCeil) + ",\"at_daily_floor\":" + f_bool(atFloor) + ",\"blocked_today\":" + f_bool(sBias == 1 ? blkL : sBias == -1 ? blkS : false) + ",\"in_clean_zone\":" + f_bool(f_inZone(close)) + ",\"next_ceiling\":" + f_num(nCeil) + ",\"next_ceiling_tf\":" + (na(nCeil) ? "null" : f_q(f_lvlTfName(nCeilTfc))) + ",\"next_floor\":" + f_num(nFloor) + ",\"next_floor_tf\":" + (na(nFloor) ? "null" : f_q(f_lvlTfName(nFloorTfc))) + "}"
     j += ",\"setup\":{\"side\":" + f_q(sdx == 1 ? "LONG" : sdx == -1 ? "SHORT" : "NONE") + ",\"range_top\":" + f_num(hasS ? rTop : na) + ",\"range_bottom\":" + f_num(hasS ? rBot : na) + ",\"range_candles\":" + (hasS ? str.tostring(rBars) : "null") + ",\"liquidity_grab\":" + f_bool(hasS and rLiq) + ",\"in_clean_zone\":" + f_bool(hasS and rZone) + ",\"breakout_high\":" + f_num(hasS ? bHi : na) + ",\"breakout_low\":" + f_num(hasS ? bLo : na) + ",\"rubber_band\":" + f_bool(hasS and (wickSeen or evWick)) + "}"
-    j += ",\"order\":{\"active\":" + f_bool(st == 1) + ",\"type\":\"STOP\",\"action\":" + f_q(sdx == 1 ? "BUY" : sdx == -1 ? "SELL" : "NONE") + ",\"price\":" + f_num(hasS ? trig : na) + ",\"stop_loss\":" + f_num(hasS ? (sd == 1 ? bLo - buf : bHi + buf) : na) + ",\"cancel_after_candles\":" + str.tostring(maxWait) + "}"
+    j += ",\"order\":{\"active\":" + f_bool(orderSent) + ",\"type\":\"STOP\",\"action\":" + f_q(sdx == 1 ? "BUY" : sdx == -1 ? "SELL" : "NONE") + ",\"price\":" + f_num(hasS ? trig : na) + ",\"stop_loss\":" + f_num(hasS ? (sd == 1 ? bLo - buf : bHi + buf) : na) + ",\"cancel_after_candles\":" + str.tostring(maxWait) + "}"
     j += ",\"trade\":{\"status\":" + f_q(status) + ",\"entry\":" + f_num(hasT ? eP : na) + ",\"stop\":" + f_num(hasT ? sP : na) + ",\"risk_per_unit\":" + f_num(hasT ? risk : na) + ",\"take_profit_1r\":" + f_num(hasT ? r1 : na) + ",\"target\":" + f_num(hasT ? tgt : na) + ",\"target_source\":" + (hasT ? f_q(tgtSrc) : "null") + ",\"breakeven\":" + f_bool(hasT and beOn) + ",\"close_pct_at_1r\":" + str.tostring(exitPlan == EX_LEVEL ? partPct : 0, "#") + ",\"open_r\":" + f_numOrNull(oNow, "0.00") + ",\"exit_price\":" + (ev == "EXIT" ? f_num(exitPx) : "null") + ",\"result_r\":" + (ev == "EXIT" ? f_numOrNull(exitR, "0.00") : "null") + ",\"note\":" + f_q(ev == "EXIT" or ev == "STOP_ORDER_CANCELLED" ? whyTxt : "") + "}"
-    j += ",\"record\":{\"trades\":" + str.tostring(nTr) + ",\"wins\":" + str.tostring(nW) + ",\"breakeven\":" + str.tostring(nBE) + ",\"losses\":" + str.tostring(nL) + ",\"win_rate\":" + f_numOrNull(wr, "0.0") + ",\"net_r\":" + str.tostring(sumR, "0.00") + ",\"note\":\"this chart's history, no fees\"}"
+    j += ",\"record\":{\"trades\":" + str.tostring(nTr) + ",\"wins\":" + str.tostring(nW) + ",\"breakeven\":" + str.tostring(nBE) + ",\"losses\":" + str.tostring(nL) + ",\"win_rate\":" + f_numOrNull(wr, "0.0") + ",\"net_r\":" + str.tostring(sumR, "0.00") + ",\"note\":\"signal-side estimate, excludes fees; use Strategy Tester for broker-emulator results\"}"
     j += "}"
     j
 
 f_statusNow() =>
-    st == 2 ? "OPEN" : st == 1 ? "ORDER_WORKING" : "FLAT"
+    st == 2 ? "OPEN" : st == 1 ? (orderSent ? "ORDER_WORKING" : "WAITING_FOR_WICK") : "FLAT"
 
 if cf and botMode != PK_OFF
     if evSess
         alert(f_json("SESSION_BIAS", f_statusNow()), alert.freq_all)
     if evArm
+        alert(f_json("SETUP_ARMED", "WAITING_FOR_WICK"), alert.freq_all)
+    if evOrderPlaced
         alert(f_json("STOP_ORDER_PLACED", "ORDER_WORKING"), alert.freq_all)
     if evCancel
         alert(f_json("STOP_ORDER_CANCELLED", "CANCELLED"), alert.freq_all)
@@ -1242,7 +1352,7 @@ if cf and botMode != PK_OFF
         alert(f_json("TOO_FAST_TAKE_PROFIT", st == 2 ? "OPEN" : "CLOSED"), alert.freq_all)
     if evExit
         alert(f_json("EXIT", "CLOSED"), alert.freq_all)
-    bool anyEvent = evSess or evArm or evCancel or evEntry or evBE or evFast or evExit
+    bool anyEvent = evSess or evArm or evOrderPlaced or evCancel or evEntry or evBE or evFast or evExit
     if botMode == PK_EVERY and not anyEvent
         alert(f_json("BAR_CLOSE", f_statusNow()), alert.freq_all)
 
@@ -1373,7 +1483,7 @@ if showPanel and barstate.islast
     bool wk = st == 2 or (st == 1 and wickSeen)
     f_kvs(r, "Rubber band wick", wk ? "seen" : st == 1 ? "waiting for the dip" : "—", wk ? cGold : st == 1 ? cAmber : cGrey, wk ? 1 : st == 1 ? 0 : -1)
     r += 1
-    f_kvs(r, "Entry", st == 2 ? (sd == 1 ? "▲ " : "▼ ") + str.tostring(eP, fp) : st == 1 ? (sd == 1 ? "buy stop " : "sell stop ") + str.tostring(trig, fp) : "—", st == 2 ? f_biasCol(sd) : st == 1 ? cCyan : cGrey, st == 2 ? 1 : st == 1 ? 0 : -1)
+    f_kvs(r, "Entry", st == 2 ? (sd == 1 ? "▲ " : "▼ ") + str.tostring(eP, fp) : st == 1 ? (orderSent ? (sd == 1 ? "buy stop " : "sell stop ") + str.tostring(trig, fp) : "waiting for wick") : "—", st == 2 ? f_biasCol(sd) : st == 1 ? cCyan : cGrey, st == 2 ? 1 : st == 1 ? 0 : -1)
     r += 1
 
     string stTxt = "LOOKING FOR A RANGE"
@@ -1441,4 +1551,4 @@ if showPanel and barstate.islast
         f_kv(r, "Profit factor", grossL > 0 ? str.tostring(grossW / grossL, "0.00") : nW > 0 ? "no losses yet" : "—", grossL > 0 and grossW / grossL >= 1 ? cBuy : cSilver)
         r += 1
 
-    f_span(r, "Record = this chart's history · no fees · not financial advice", cGrey, D_HEAD, D_SIZE)
+    f_span(r, "Signal-side record estimate · fees excluded · not financial advice", cGrey, D_HEAD, D_SIZE)
